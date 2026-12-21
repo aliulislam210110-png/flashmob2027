@@ -1,4 +1,4 @@
-const CFG = { GOAL: 400, PRICE: 399, LINK: https://tickify.live/o/tickify/electro-music-flashmob-1-0};
+const CFG = { GOAL: 400, PRICE: 399, LINK: 'https://tickify.live/o/tickify/electro-music-flashmob-1-0'};
 const TABS = { Volunteers: ['code','nick','salt','hash','active'], Sales: ['id','code','source','ticket','qty','status','at'], Log: ['at','who','action','detail'] };
 const book = () => SpreadsheetApp.getActive();
 const cache = () => CacheService.getScriptCache();
