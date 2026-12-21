@@ -1,0 +1,175 @@
+const CFG = { GOAL: 400, PRICE: 399, LINK: https://tickify.live/o/tickify/electro-music-flashmob-1-0};
+const TABS = { Volunteers: ['code','nick','salt','hash','active'], Sales: ['id','code','source','ticket','qty','status','at'], Log: ['at','who','action','detail'] };
+const book = () => SpreadsheetApp.getActive();
+const cache = () => CacheService.getScriptCache();
+const hash = (s, salt) => Utilities.base64Encode(Utilities.computeHmacSha256Signature(s, salt));
+const now = () => new Date().toISOString();
+
+function rows(t) {
+  return book().getSheetByName(t).getDataRange().getValues().slice(1).map((r, i) =>
+    TABS[t].reduce((o, k, j) => (o[k] = String(r[j]), o), { row: i + 2 }));
+}
+function save(t, o, row) {
+  const s = book().getSheetByName(t);
+  if (!row) { row = s.getLastRow() + 1; if (row > s.getMaxRows()) s.insertRowsAfter(row - 1, 500); }
+  s.getRange(row, 1, 1, TABS[t].length).setNumberFormat('@').setValues([TABS[t].map(k => String(o[k]))]);
+}
+const log = (who, action, detail) => save('Log', { at: now(), who, action, detail });
+
+// Run once, after adding the ADMIN_PASS script property.
+function setup() {
+  for (const t in TABS) {
+    if (!book().getSheetByName(t)) book().insertSheet(t);
+    save(t, TABS[t].reduce((o, k) => (o[k] = k, o), {}), 1);
+  }
+  const p = PropertiesService.getScriptProperties(), pw = p.getProperty('ADMIN_PASS');
+  if (pw) {
+    if (pw.length < 12) throw new Error('ADMIN_PASS needs 12+ characters');
+    const salt = Utilities.getUuid();
+    p.setProperties({ SALT: salt, ADMIN: hash(pw, salt) });
+    p.deleteProperty('ADMIN_PASS');
+  }
+}
+
+const clean = n => String(n || '').replace(/[<>]/g, '').replace(/^[=+\-@\s]+/, '').trim().slice(0, 20);
+const newPin = () => String(parseInt(Utilities.getUuid().slice(0, 8), 16) % 900000 + 100000);
+function freeNick(n, code) {
+  n = clean(n);
+  if (!n || rows('Volunteers').some(v => v.code !== code && v.nick.toLowerCase() === n.toLowerCase())) throw new Error('Choose a different nickname');
+  return n;
+}
+function addVol(nick, code) {
+  code = code || 'FM' + Utilities.getUuid().slice(0, 5).toUpperCase();
+  const pin = newPin(), salt = Utilities.getUuid();
+  save('Volunteers', { code, nick: freeNick(nick), salt, hash: hash(pin, salt), active: 'Y' });
+  return { code, pin };
+}
+
+function seed() {
+  clearSample();
+  [['SAMPLE1','SAMPLE Rafi',5], ['SAMPLE2','SAMPLE Mim',3]].forEach(([c, n, q]) => {
+    Logger.log(c + ' PIN ' + addVol(n, c).pin);
+    save('Sales', { id: c, code: c, source: 'offline', ticket: c + '-T', qty: q, status: 'approved', at: now() });
+  });
+}
+function clearSample() {
+  ['Sales','Volunteers'].forEach(t => rows(t).reverse().filter(r => r.code.indexOf('SAMPLE') === 0)
+    .forEach(r => book().getSheetByName(t).deleteRow(r.row)));
+  cache().remove('board');
+}
+
+function tally() {
+  const t = {}, last = {};
+  rows('Sales').filter(s => s.status === 'approved').forEach(s => {
+    t[s.code] = (t[s.code] || 0) + Number(s.qty);
+    if (!last[s.code] || s.at > last[s.code]) last[s.code] = s.at;
+  });
+  return { t, last };
+}
+function board() {
+  const hit = cache().get('board');
+  if (hit) return JSON.parse(hit);
+  const { t, last } = tally();
+  const list = rows('Volunteers').filter(v => v.active === 'Y' && t[v.code])
+    .sort((a, b) => t[b.code] - t[a.code] || last[a.code].localeCompare(last[b.code]))
+    .map((v, i) => ({ rank: i + 1, nick: v.nick, tickets: t[v.code] }));
+  const out = { total: Object.keys(t).reduce((n, k) => n + t[k], 0), goal: CFG.GOAL, list };
+  cache().put('board', JSON.stringify(out), 25);
+  return out;
+}
+
+function login(code, pin) {
+  code = String(code || '').trim().toUpperCase().slice(0, 20);
+  const key = 'fail_' + code, fails = Number(cache().get(key) || 0);
+  if (fails >= 5) throw new Error('Locked. Try again in 15 minutes.');
+  let who;
+  if (code === 'ADMIN') {
+    const p = PropertiesService.getScriptProperties();
+    if (p.getProperty('ADMIN') && hash(String(pin), p.getProperty('SALT')) === p.getProperty('ADMIN')) who = { code, role: 'admin' };
+  } else {
+    const v = rows('Volunteers').find(v => v.code === code && v.active === 'Y');
+    if (v && hash(String(pin), v.salt) === v.hash) who = { code, role: 'vol' };
+  }
+  if (!who) { cache().put(key, String(fails + 1), 900); throw new Error('Wrong code or PIN'); }
+  cache().remove(key);
+  who.token = Utilities.getUuid();
+  cache().put('s_' + who.token, code, 21600);
+  return who;
+}
+function me(token) {
+  const code = cache().get('s_' + token);
+  if (!code) throw new Error('Please log in again');
+  if (code === 'ADMIN') return { code, role: 'admin' };
+  if (!rows('Volunteers').some(v => v.code === code && v.active === 'Y')) throw new Error('Please log in again');
+  return { code, role: 'vol' };
+}
+
+function ticket(t, skipId) {
+  t = String(t || '').replace(/\s/g, '').toUpperCase();
+  if (!/^[A-Z0-9][A-Z0-9_-]{2,39}$/.test(t)) throw new Error('Check the ticket ID (letters, numbers, dashes)');
+  if (rows('Sales').some(s => s.ticket === t && s.id !== skipId && (s.status === 'pending' || s.status === 'approved')))
+    throw new Error('That ticket ID is already claimed');
+  return t;
+}
+function qtyOf(q) {
+  q = Number(q);
+  if (!Number.isInteger(q) || q < 1 || q > 20) throw new Error('Tickets must be 1 to 20');
+  return q;
+}
+const sourceOf = s => s === 'offline' ? 'offline' : 'tickify';
+
+function act(q) {
+  if (q.action === 'login') return login(q.code, q.pin);
+  const u = me(q.token);
+  if (q.action === 'submit') {
+    if (u.role !== 'vol') throw new Error('Volunteers only');
+    const s = { id: Utilities.getUuid(), code: u.code, source: sourceOf(q.source), ticket: ticket(q.ticket), qty: qtyOf(q.qty), status: 'pending', at: now() };
+    save('Sales', s); log(u.code, 'submit', JSON.stringify(s));
+    return s;
+  }
+  const admin = u.role === 'admin';
+  if (q.action === 'list') return {
+    sales: rows('Sales').filter(s => s.status !== 'deleted' && (admin || s.code === u.code)),
+    vols: admin ? rows('Volunteers').map(v => ({ code: v.code, nick: v.nick, active: v.active })) : [],
+    tickets: tally().t[u.code] || 0, price: CFG.PRICE, link: CFG.LINK
+  };
+  if (!admin) throw new Error('Admin only');
+  let result = {}, before = '';
+  if (q.action === 'addVol') result = addVol(q.nick);
+  else if (q.action === 'setVol') {
+    const v = rows('Volunteers').find(v => v.code === q.code);
+    if (!v) throw new Error('Not found');
+    before = JSON.stringify({ nick: v.nick, active: v.active });
+    if (q.nick) v.nick = freeNick(q.nick, v.code);
+    if (q.active) v.active = q.active === 'Y' ? 'Y' : 'N';
+    if (q.reset) { const pin = newPin(); v.hash = hash(pin, v.salt); result = { code: v.code, pin }; }
+    save('Volunteers', v, v.row);
+  } else if (q.action === 'setSale') {
+    const s = rows('Sales').find(s => s.id === q.id);
+    if (!s) throw new Error('Not found');
+    before = JSON.stringify(s);
+    if (q.qty) s.qty = qtyOf(q.qty);
+    if (q.status) {
+      if (['approved','rejected','deleted'].indexOf(q.status) < 0) throw new Error('Bad status');
+      s.status = q.status;
+    }
+    if (q.ticket || s.status === 'approved') s.ticket = ticket(q.ticket || s.ticket, s.id);
+    save('Sales', s, s.row);
+  } else throw new Error('Unknown action');
+  log(u.code, q.action, JSON.stringify({ before, change: Object.assign({}, q, { token: undefined }) }));
+  cache().remove('board');
+  return result;
+}
+
+function route(q) {
+  if (q.action === 'board') return board();
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try { return act(q); } finally { SpreadsheetApp.flush(); lock.releaseLock(); }
+}
+function doPost(e) {
+  let out;
+  try { out = { ok: true, data: route(JSON.parse(e.postData.contents)) }; }
+  catch (err) { out = { ok: false, error: err.message }; }
+  return ContentService.createTextOutput(JSON.stringify(out)).setMimeType(ContentService.MimeType.JSON);
+}
